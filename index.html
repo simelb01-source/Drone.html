@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Charlytaxi-Air | Drohnen-Architekt</title>
+    <style>
+        * { box-sizing: border-box; touch-action: none; }
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background-color: #0b1e3d; /* Passender Dunkelblau-Ton für die Ränder */
+            font-family: Arial, sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            height: 100vh;
+            width: 100vw;
+        }
+        
+        #ui-top {
+            color: white;
+            padding: 10px;
+            text-align: center;
+            width: 100%;
+            background: rgba(0,0,0,0.6);
+            z-index: 10;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        .highlight { color: #4CAF50; font-weight: bold; }
+
+        canvas {
+            display: block;
+            background: transparent; /* Transparent, da der Hintergrund nun im Canvas selbst gezeichnet wird */
+            width: 100%;
+            height: calc(100vh - 50px - 150px);
+        }
+
+        /* --- MOBILE CONTROLS --- */
+        #mobile-controls {
+            position: fixed;
+            bottom: 0;
+            left: 0;
+            width: 100%;
+            height: 150px;
+            background: rgba(11, 30, 61, 0.9); /* Gleiches Blau wie der Rand */
+            display: none; 
+            z-index: 20;
+            pointer-events: none;
+        }
+
+        #joystick-zone {
+            position: absolute;
+            left: 30px;
+            bottom: 20px;
+            width: 120px;
+            height: 120px;
+            pointer-events: auto;
+        }
+        #joystick-base {
+            width: 100%;
+            height: 100%;
+            background: rgba(255, 255, 255, 0.05);
+            border: 2px solid rgba(255, 255, 255, 0.15);
+            border-radius: 50%;
+            position: relative;
+        }
+        #joystick-stick {
+            width: 50px;
+            height: 50px;
+            background: rgba(255, 255, 255, 0.4);
+            border-radius: 50%;
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+        }
+
+        #grab-btn {
+            position: absolute;
+            right: 40px;
+            bottom: 35px;
+            width: 90px;
+            height: 90px;
+            background: #e53935;
+            border: 4px solid rgba(255,255,255,0.3);
+            border-radius: 50%;
+            color: white;
+            font-weight: bold;
+            font-size: 14px;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            pointer-events: auto;
+            box-shadow: 0 5px 15px rgba(0,0,0,0.8);
+            user-select: none;
+        }
+        #grab-btn:active { transform: scale(0.9); background: #b71c1c; }
+
+        #win-screen {
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background: rgba(11, 17, 32, 0.95);
+            color: #4CAF50;
+            padding: 40px;
+            border-radius: 15px;
+            text-align: center;
+            font-size: 1.8em;
+            display: none;
+            border: 2px solid #4CAF50;
+            z-index: 50;
+        }
+        #win-screen span { font-size: 0.5em; color: white; display: block; margin-top: 10px; cursor: pointer;}
+    </style>
+</head>
+<body>
+
+    <div id="ui-top">
+        Charlytaxi-Air Bauauftrag: <span id="score" class="highlight">0</span> / 8
+    </div>
+
+    <canvas id="gameCanvas"></canvas>
+
+    <div id="mobile-controls">
+        <div id="joystick-zone">
+            <div id="joystick-base">
+                <div id="joystick-stick"></div>
+            </div>
+        </div>
+        <div id="grab-btn">GREIFEN</div>
+    </div>
+
+    <div id="win-screen">
+        🏗️ Turm fertig! 🏗️
+        <span onclick="resetGame()">Zum Neustarten tippen</span>
+    </div>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const scoreEl = document.getElementById('score');
+        const winScreen = document.getElementById('win-screen');
+        const mobileControls = document.getElementById('mobile-controls');
+        const joystickStick = document.getElementById('joystick-stick');
+
+        let isMobile = false;
+        if ('ontouchstart' in window || navigator.maxTouchPoints > 0) {
+            isMobile = true;
+            mobileControls.style.display = 'block';
+        }
+
+        function resizeCanvas() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight - 50 - (isMobile ? 150 : 0);
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        const FRICTION = 0.92;
+        const BLOCK_SIZE = 40;
+        const TOTAL_BLOCKS = 8;
+
+        let keys = {};
+        let score = 0;
+        let gameOver = false;
+        let touchInput = { x: 0, y: 0 };
+
+        const drone = {
+            x: 150, y: 200, vx: 0, vy: 0,
+            speed: 1.2, carrying: false, propellerAngle: 0, tilt: 0
+        };
+
+        function getSupplyZone() { return { x: 50, y: canvas.height - 60, w: BLOCK_SIZE, h: BLOCK_SIZE }; }
+        function getBuildZone() { return { x: canvas.width - 90, y: canvas.height - 60, w: BLOCK_SIZE, h: BLOCK_SIZE }; }
+        
+        let targetYOffset = 0; 
+        let placedBlocks = [];
+        let activeBlock = { x: 0, y: 0, w: BLOCK_SIZE, h: BLOCK_SIZE, visible: true };
+
+        function resetActiveBlock() {
+            let sz = getSupplyZone();
+            activeBlock.x = sz.x; activeBlock.y = sz.y; activeBlock.visible = true;
+        }
+        resetActiveBlock();
+
+        window.addEventListener('keydown', e => { keys[e.code] = true; if(e.code==='Space') e.preventDefault(); });
+        window.addEventListener('keyup', e => keys[e.code] = false);
+
+        const joystickZone = document.getElementById('joystick-zone');
+        let joystickActive = false;
+        let joystickCenter = { x: 0, y: 0 };
+        const maxRadius = 40;
+
+        joystickZone.addEventListener('touchstart', (e) => {
+            e.preventDefault();
+            joystickActive = true;
+            const rect = joystickZone.getBoundingClientRect();
+            joystickCenter.x = rect.left + rect.width / 2;
+            joystickCenter.y = rect.top + rect.height / 2;
+            handleJoystickMove(e.touches[0]);
+        });
+
+        window.addEventListener('touchmove', (e) => {
+            if (!joystickActive) return;
+            e.preventDefault(); 
+            handleJoystickMove(e.touches[0]);
+        }, { passive: false });
+
+        window.addEventListener('touchend', (e) => {
+            for (let i = 0; i < e.changedTouches.length; i++) {
+                const rect = joystickZone.getBoundingClientRect();
+                if (e.changedTouches[i].clientX > rect.left && e.changedTouches[i].clientX < rect.right) {
+                    joystickActive = false;
+                    joystickStick.style.transform = `translate(-50%, -50%)`;
+                    touchInput.x = 0; touchInput.y = 0;
+                }
+            }
+        });
+
+        function handleJoystickMove(touch) {
+            let dx = touch.clientX - joystickCenter.x;
+            let dy = touch.clientY - joystickCenter.y;
+            let distance = Math.sqrt(dx * dx + dy * dy);
+
+            if (distance > maxRadius) {
+                dx = (dx / distance) * maxRadius;
+                dy = (dy / distance) * maxRadius;
+                distance = maxRadius;
+            }
+
+            joystickStick.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
+            touchInput.x = dx / maxRadius;
+            touchInput.y = dy / maxRadius;
+        }
+
+        document.getElementById('grab-btn').addEventListener('touchstart', (e) => {
+            e.preventDefault();
+            if (gameOver) resetGame(); else handleGrabDrop();
+        });
+        window.addEventListener('keydown', e => {
+            if (e.code === 'Space') { if (gameOver) resetGame(); else handleGrabDrop(); }
+        });
+
+        function handleGrabDrop() {
+            let bz = getBuildZone();
+            let currentTargetY = bz.y + targetYOffset;
+
+            if (!drone.carrying) {
+                if (activeBlock.visible) {
+                    let dx = drone.x - (activeBlock.x + activeBlock.w/2);
+                    let dy = drone.y - (activeBlock.y + activeBlock.h/2);
+                    if (Math.abs(dx) < 50 && Math.abs(dy) < 60) {
+                        drone.carrying = true;
+                        activeBlock.visible = false;
+                    }
+                }
+            } else {
+                let blockCenterX = drone.x;
+                let blockCenterY = drone.y + 40;
+                let targetCenterX = bz.x + bz.w / 2;
+                let targetCenterY = currentTargetY + bz.h / 2;
+
+                if (Math.abs(blockCenterX - targetCenterX) < 30 && Math.abs(blockCenterY - targetCenterY) < 35) {
+                    placedBlocks.push({ x: bz.x, y: currentTargetY, w: BLOCK_SIZE, h: BLOCK_SIZE });
+                    score++;
+                    scoreEl.innerText = score;
+                    targetYOffset -= BLOCK_SIZE;
+                    resetActiveBlock();
+                    if (score >= TOTAL_BLOCKS) winGame();
+                } else {
+                    resetActiveBlock();
+                }
+                drone.carrying = false;
+            }
+        }
+
+        // --- GAME LOOP ---
+        function update() {
+            if (gameOver) return;
+
+            let inputX = (keys['KeyA'] || keys['ArrowLeft']) ? -1 : (keys['KeyD'] || keys['ArrowRight']) ? 1 : touchInput.x;
+            let inputY = (keys['KeyW'] || keys['ArrowUp']) ? -1 : (keys['KeyS'] || keys['ArrowDown']) ? 1 : touchInput.y;
+
+            drone.vx += inputX * drone.speed;
+            drone.vy += inputY * drone.speed;
+
+            drone.vx *= FRICTION;
+            drone.vy *= FRICTION;
+
+            drone.x += drone.vx;
+            drone.y += drone.vy;
+
+            drone.x = Math.max(30, Math.min(canvas.width - 30, drone.x));
+            drone.y = Math.max(30, Math.min(canvas.height - 30, drone.y));
+
+            drone.propellerAngle += drone.carrying ? 0.8 : 0.5;
+            drone.tilt = drone.vx * 2;
+        }
+
+        function draw() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            
+            // --- NEU: EXAKTES HINTERGRUND-LAYOUT AUS DEM BILD ---
+            drawVisitenkartenHintergrund();
+
+            let sz = getSupplyZone();
+            let bz = getBuildZone();
+            let currentTargetY = bz.y + targetYOffset;
+
+            // Dunklerer Boden
+            ctx.fillStyle = '#3e2723'; ctx.fillRect(0, canvas.height - 20, canvas.width, 20);
+            ctx.fillStyle = '#1b3a10'; ctx.fillRect(0, canvas.height - 25, canvas.width, 10);
+
+            // Zonen
+            ctx.fillStyle = '#FFD700'; ctx.fillRect(sz.x - 5, sz.y - 5, sz.w + 10, sz.h + 10);
+            ctx.fillStyle = '#555'; ctx.fillRect(sz.x, sz.y, sz.w, sz.h);
+            
+            ctx.setLineDash([5, 5]); ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.lineWidth=2;
+            ctx.strokeRect(bz.x, currentTargetY, bz.w, bz.h);
+            ctx.setLineDash([]); ctx.lineWidth=1;
+
+            // Blöcke
+            placedBlocks.forEach(b => draw3DBlock(b.x, b.y, '#4a4a4a', '#5a5a5a'));
+            if (activeBlock.visible) draw3DBlock(activeBlock.x, activeBlock.y, '#777', '#888');
+
+            drawDrone();
+        }
+
+        // --- DIE FUNKTION FÜR DAS BILD ---
+        function drawVisitenkartenHintergrund() {
+            // 1. Ganzflächiger blauer Hintergrund (ähnlich wie auf dem Bild)
+            ctx.fillStyle = '#14467a'; // Ein schönes, klares Firmen-Blau
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            // 2. Text-Einstellungen (Weiß, saubere Schrift)
+            ctx.fillStyle = '#ffffff';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+
+            const centerX = canvas.width / 2;
+            const centerY = canvas.height / 2 - 40; // Etwas nach oben verschoben, damit der Boden nicht drüber liegt
+
+            // Abmessungen der "Karte" im Hintergrund
+            const cardWidth = 350;
+            const lineHeight = 1; // Dicke der Linien
+            const lineMargin = 50; // Abstand der Linien zum linken/rechten Rand
+
+            // 3. Obere Linie zeichnen
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = lineHeight;
+            ctx.beginPath();
+            ctx.moveTo(centerX - cardWidth/2 + lineMargin, centerY - 50);
+            ctx.lineTo(centerX + cardWidth/2 - lineMargin, centerY - 50);
+            ctx.stroke();
+
+            // 4. Text Zeile 1: Firmenname
+            ctx.font = 'bold 32px Arial, sans-serif';
+            ctx.fillText('Charlytaxi - Air', centerX, centerY - 15);
+
+            // 5. Text Zeile 2: Telefonnummer
+            ctx.font = '20px Arial, sans-serif';
+            ctx.fillText('079 674 67 68', centerX, centerY + 25);
+
+            // 6. Text Zeile 3: E-Mail
+            ctx.fillText('info@charlytaxi - air.ch', centerX, centerY + 55);
+
+            // 7. Untere Linie zeichnen
+            ctx.beginPath();
+            ctx.moveTo(centerX - cardWidth/2 + lineMargin, centerY + 85);
+            ctx.lineTo(centerX + cardWidth/2 - lineMargin, centerY + 85);
+            ctx.stroke();
+        }
+
+        function draw3DBlock(x, y, cT, cS) {
+            ctx.fillStyle = cS; ctx.beginPath(); ctx.moveTo(x, y+BLOCK_SIZE); ctx.lineTo(x+8, y+8); ctx.lineTo(x+BLOCK_SIZE+8, y+8); ctx.lineTo(x+BLOCK_SIZE, y+BLOCK_SIZE); ctx.closePath(); ctx.fill();
+            ctx.fillStyle = cT; ctx.fillRect(x, y, BLOCK_SIZE, BLOCK_SIZE); ctx.strokeStyle='#222'; ctx.strokeRect(x, y, BLOCK_SIZE, BLOCK_SIZE);
+        }
+
+        function drawDrone() {
+            ctx.save();
+            ctx.translate(drone.x, drone.y);
+            ctx.rotate((drone.tilt * Math.PI) / 180);
+            const armL = 28;
+
+            drawPropeller(-armL, -armL); drawPropeller(armL, -armL);
+            drawPropeller(-armL, armL); drawPropeller(armL, armL);
+
+            ctx.strokeStyle = '#ccc'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+            ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(-armL,-armL); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(armL,-armL); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(-armL,armL); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(armL,armL); ctx.stroke();
+
+            [[-armL,-armL],[armL,-armL],[-armL,armL],[armL,armL]].forEach(m => {
+                ctx.fillStyle='#999'; ctx.beginPath(); ctx.arc(m[0],m[1],5,0,Math.PI*2); ctx.fill();
+            });
+
+            let bg = ctx.createLinearGradient(0,-12,0,12); bg.addColorStop(0,'#ffffff'); bg.addColorStop(1,'#cccccc');
+            ctx.fillStyle = bg; ctx.beginPath(); ctx.ellipse(0,0,15,12,0,0,Math.PI*2); ctx.fill(); ctx.strokeStyle='#aaa'; ctx.lineWidth=1; ctx.stroke();
+            
+            ctx.fillStyle='#e53935'; ctx.beginPath(); ctx.ellipse(0,-13,4,4,0,0,Math.PI*2); ctx.fill();
+
+            ctx.strokeStyle='#ccc'; ctx.lineWidth=2.5;
+            ctx.beginPath(); ctx.moveTo(-10,10); ctx.lineTo(-18,18); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(10,10); ctx.lineTo(18,18); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(-25,18); ctx.lineTo(-11,18); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(11,18); ctx.lineTo(25,18); ctx.stroke();
+
+            if (!drone.carrying) {
+                ctx.fillStyle='#111'; ctx.beginPath(); ctx.arc(0,14,4,0,Math.PI*2); ctx.fill();
+                ctx.fillStyle='#1a237e'; ctx.beginPath(); ctx.arc(0,14,2,0,Math.PI*2); ctx.fill();
+            }
+
+            if (drone.carrying) {
+                ctx.rotate(-(drone.tilt * Math.PI) / 180);
+                ctx.strokeStyle='#999'; ctx.lineWidth=2; ctx.beginPath(); ctx.moveTo(0,14); ctx.lineTo(0,30); ctx.stroke();
+                ctx.strokeStyle='#FFD700'; ctx.lineWidth=3; ctx.beginPath(); ctx.arc(0,32,4,0,Math.PI,false); ctx.stroke();
+                draw3DBlock(-BLOCK_SIZE/2, 36, '#4a4a4a', '#5a5a5a');
+            }
+            ctx.restore();
+        }
+
+        function drawPropeller(x, y) {
+            ctx.save(); ctx.translate(x,y); ctx.rotate(drone.propellerAngle * (x>0?1:-1));
+            ctx.fillStyle='rgba(150, 200, 255, 0.2)'; ctx.beginPath(); ctx.arc(0,0,14,0,Math.PI*2); ctx.fill();
+            ctx.fillStyle='rgba(200, 200, 200, 0.9)';
+            ctx.fillRect(-2,-13,4,26); ctx.fillRect(-13,-2,26,4);
+            ctx.fillStyle='#555'; ctx.beginPath(); ctx.arc(0,0,3,0,Math.PI*2); ctx.fill();
+            ctx.restore();
+        }
+
+        function winGame() { gameOver = true; winScreen.style.display = 'block'; }
+
+        function resetGame() {
+            score=0; scoreEl.innerText=0; targetYOffset=0; placedBlocks=[];
+            drone.x=150; drone.y=200; drone.vx=0; drone.vy=0; drone.carrying=false; drone.tilt=0;
+            resetActiveBlock();
+            winScreen.style.display='none'; gameOver=false;
+        }
+
+        function gameLoop() { update(); draw(); requestAnimationFrame(gameLoop); }
+        gameLoop();
+    </script>
+</body>
+</html>
